@@ -68,9 +68,8 @@ class Mouse:
         os.close(self.fd)
 
 
-def record(path, seconds):
-    """(time, dx) of the motion on an event device."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+def record(fd, seconds):
+    """(time, dx) of the motion on an open event device, which it closes."""
     got, end = [], time.monotonic() + seconds
     while time.monotonic() < end:
         select.select([fd], [], [], 0.05)
@@ -115,6 +114,8 @@ class Case(unittest.TestCase):
             ready, end = select.select([proc.stderr], [], [], 10)[0], time.monotonic() + 10
             while ready and NAME not in proc.stderr.readline() and time.monotonic() < end:
                 ready = select.select([proc.stderr], [], [], 10)[0]
+            # open before the hand moves: what comes before that is not seen
+            events = os.open(virtual, os.O_RDONLY | os.O_NONBLOCK)
             r, w = os.pipe()
             pid = os.fork()
             if pid == 0:
@@ -123,7 +124,7 @@ class Case(unittest.TestCase):
                 finally:
                     os._exit(0)
             os.close(w)
-            motion = record(virtual, seconds + 0.6)
+            motion = record(events, seconds + 0.6)
             os.waitpid(pid, 0)
             moved = int(os.read(r, 32) or b"0")
             os.close(r)
