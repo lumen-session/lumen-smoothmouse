@@ -1,0 +1,11 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    uses: lumen-session/lumen-session/.github/workflows/component.yml@main
+    with:
+      component: lumen-smoothmouse

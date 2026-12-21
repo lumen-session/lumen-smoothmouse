@@ -1,0 +1,2 @@
+option('smoothmouse', type: 'feature', value: 'auto',
+       description: 'lumen-smoothmouse: steadies the mouse pointer (Linux, a systemd service)')
