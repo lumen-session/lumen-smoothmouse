@@ -65,6 +65,8 @@ struct source {
 	// the buttons it holds, and whether the kernel dropped some of its events
 	unsigned long down[NLONGS(KEY_CNT)];
 	bool dropped;
+	// not yet: a button was down when it showed up
+	bool grabbed;
 };
 
 static struct source sources[MAX_SOURCES];
@@ -293,6 +295,35 @@ static void end_report(struct source *s) {
 	s->wheel = s->wheel_hr = s->hwheel = s->hwheel_hr = false;
 }
 
+static bool button_down(int fd) {
+	unsigned long keys[NLONGS(KEY_CNT)] = {0};
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+		return false;
+	}
+	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
+		if (test_bit(keys, b)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// Grab `s`, unless a button is down: the session saw it pressed and has to see
+/// it released. Says false if it can't be grabbed at all.
+static bool grab(struct source *s) {
+	if (button_down(s->fd)) {
+		return true;
+	}
+	if (ioctl(s->fd, EVIOCGRAB, 1) < 0) {
+		fprintf(stderr, "lumen-smoothmouse: can't take %s (%s): %s\n", s->name,
+		        s->path, strerror(errno));
+		return false;
+	}
+	s->grabbed = true;
+	fprintf(stderr, "lumen-smoothmouse: smoothing %s (%s)\n", s->name, s->path);
+	return true;
+}
+
 static void read_source(struct source *s) {
 	struct input_event evs[64];
 	ssize_t n = read(s->fd, evs, sizeof(evs));
@@ -306,6 +337,14 @@ static void read_source(struct source *s) {
 		sync_buttons(s, none);
 		close(s->fd);
 		*s = sources[--nsources];
+		return;
+	}
+	if (!s->grabbed) {
+		// Still the session's: only wait for its buttons to be let go
+		if (!grab(s)) {
+			close(s->fd);
+			*s = sources[--nsources];
+		}
 		return;
 	}
 	for (size_t i = 0; i < (size_t)n / sizeof(*evs); i++) {
@@ -397,6 +436,20 @@ static bool read_sysfs(const char *dev, const char *what, char *out, size_t size
 	return n > 0;
 }
 
+/// Add the open mouse `fd` to the sources.
+static void take(int fd, const char *path, const char *name) {
+	struct source *s = &sources[nsources];
+	memset(s, 0, sizeof(*s));
+	s->fd = fd;
+	snprintf(s->path, sizeof(s->path), "%s", path);
+	snprintf(s->name, sizeof(s->name), "%s", name);
+	if (grab(s)) {
+		nsources++;
+	} else {
+		close(fd);
+	}
+}
+
 /// Take the device at `path` if it is a mouse to smooth.
 static void probe(const char *path) {
 	if (nsources >= MAX_SOURCES) {
@@ -430,18 +483,7 @@ static void probe(const char *path) {
 		close(fd);
 		return;
 	}
-	if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-		fprintf(stderr, "lumen-smoothmouse: can't take %s (%s): %s\n", name, path,
-		        strerror(errno));
-		close(fd);
-		return;
-	}
-	struct source *s = &sources[nsources++];
-	memset(s, 0, sizeof(*s));
-	s->fd = fd;
-	snprintf(s->path, sizeof(s->path), "%s", path);
-	snprintf(s->name, sizeof(s->name), "%s", name);
-	fprintf(stderr, "lumen-smoothmouse: smoothing %s (%s)\n", name, path);
+	take(fd, path, name);
 }
 
 static void scan(void) {

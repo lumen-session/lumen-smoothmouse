@@ -86,6 +86,7 @@ static int mouse(int *to) {
 	struct source *s = &sources[nsources++];
 	memset(s, 0, sizeof(*s));
 	s->fd = p[0];
+	s->grabbed = true;
 	*to = p[1];
 	return p[0];
 }
@@ -129,6 +130,24 @@ int main(void) {
 	report(b, EV_KEY, BTN_LEFT, 0);
 	read_source(&sources[1]);
 	check(!strcmp(sent(), "0"), "and is released with the other");
+
+	// A mouse taken while its button is down: the session saw the press, so it
+	// must see the release too, before the mouse is grabbed
+	nsources = 0;
+	int q[2];
+	if (pipe2(q, O_NONBLOCK)) {
+		return 1;
+	}
+	down(q[0], true);
+	take(q[0], "test", "test mouse");
+	check(!grabbed[q[0]], "a mouse with a button down is not grabbed yet");
+	report(q[1], EV_REL, REL_X, 5);
+	read_source(&sources[0]);
+	check(!grabbed[q[0]] && !strcmp(sent(), ""), "nor passed on while it is the session's");
+	down(q[0], false);
+	report(q[1], EV_KEY, BTN_LEFT, 0);
+	read_source(&sources[0]);
+	check(grabbed[q[0]] && !strcmp(sent(), ""), "it is grabbed once the button is let go");
 
 	return fails != 0;
 }
