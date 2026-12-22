@@ -2,9 +2,13 @@
 // of the virtual mouse: no device is opened, and nothing is ever grabbed.
 #define _GNU_SOURCE
 #include <linux/input.h>
+#include <linux/uinput.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -12,12 +16,21 @@
 // was asked to be grabbed
 static unsigned long keys_now[1024][(KEY_CNT / (8 * sizeof(long))) + 1];
 static int grabbed[1024];
+// The keys the virtual device was declared to have
+static bool declared[KEY_CNT];
 
 static int test_ioctl(int fd, unsigned long request, ...) {
 	va_list ap;
 	va_start(ap, request);
 	void *arg = va_arg(ap, void *);
 	va_end(ap);
+	if (request == UI_SET_KEYBIT) {
+		declared[(int)(intptr_t)arg] = true;
+		return 0;
+	}
+	if (_IOC_TYPE(request) == UINPUT_IOCTL_BASE) {
+		return 0;
+	}
 	if (request == EVIOCGRAB) {
 		grabbed[fd] = arg != NULL;
 		return 0;
@@ -30,11 +43,21 @@ static int test_ioctl(int fd, unsigned long request, ...) {
 	return -1;
 }
 
+// Nothing is ever opened for real: /dev/uinput is a pipe
+static int test_open(const char *path, int flags, ...) {
+	(void)path;
+	(void)flags;
+	int p[2];
+	return pipe2(p, O_NONBLOCK) ? -1 : p[1];
+}
+
 #define ioctl test_ioctl
+#define open test_open
 #define main smoothmouse_main
 #include "../../tools/lumen-smoothmouse/lumen-smoothmouse.c"
 #undef main
 #undef ioctl
+#undef open
 
 static int out; // what the virtual mouse was sent
 static int fails;
@@ -56,6 +79,35 @@ static const char *sent(void) {
 	}
 	text[n] = '\0';
 	return text;
+}
+
+// The key events sent since the last call, as "code:value " text
+static const char *sent_keys(void) {
+	static char text[256];
+	struct input_event ev;
+	size_t n = 0;
+	text[0] = '\0';
+	while (read(out, &ev, sizeof(ev)) == sizeof(ev)) {
+		if (ev.type == EV_KEY && n + 16 < sizeof(text)) {
+			n += (size_t)snprintf(text + n, sizeof(text) - n, "%d:%d ", ev.code, ev.value);
+		}
+	}
+	return text;
+}
+
+static bool sent_is(const char *fmt, int code) {
+	char want[64];
+	snprintf(want, sizeof(want), fmt, code, code, code);
+	return !strcmp(sent_keys(), want);
+}
+
+static void key_down(int fd, int code, bool on) {
+	unsigned long bit = 1UL << (code % (8 * sizeof(long)));
+	if (on) {
+		keys_now[fd][code / (8 * sizeof(long))] |= bit;
+	} else {
+		keys_now[fd][code / (8 * sizeof(long))] &= ~bit;
+	}
 }
 
 static void report(int fd, int type, int code, int value) {
@@ -148,6 +200,63 @@ int main(void) {
 	report(q[1], EV_KEY, BTN_LEFT, 0);
 	read_source(&sources[0]);
 	check(grabbed[q[0]] && !strcmp(sent(), ""), "it is grabbed once the button is let go");
+
+	// A mouse whose node also has keys (a composite device): they are grabbed
+	// with it, so the virtual device has to have them and pass them on
+	nsources = 0;
+	create_virtual();
+	check(declared[KEY_VOLUMEUP] && declared[KEY_PLAYPAUSE] && declared[KEY_A] &&
+	          declared[KEY_BRIGHTNESS_CYCLE] && declared[BTN_LEFT] && declared[BTN_TASK],
+	      "the virtual device has the multimedia and keyboard keys");
+	check(!declared[BTN_TOUCH] && !declared[BTN_TOOL_PEN] && !declared[BTN_TRIGGER] &&
+	          !declared[BTN_SOUTH] && !declared[BTN_DPAD_UP] && !declared[BTN_TRIGGER_HAPPY1],
+	      "and nothing that would make it a tablet or a joystick");
+
+	mouse(&a);
+	report(a, EV_KEY, KEY_VOLUMEUP, 1);
+	read_source(&sources[0]);
+	report(a, EV_KEY, KEY_VOLUMEUP, 2);
+	read_source(&sources[0]);
+	report(a, EV_KEY, KEY_VOLUMEUP, 0);
+	read_source(&sources[0]);
+	check(sent_is("%d:1 %d:2 %d:0 ", KEY_VOLUMEUP), "a key goes through, with its repeats");
+
+	report(a, EV_KEY, KEY_PLAYPAUSE, 1);
+	read_source(&sources[0]);
+	sent_keys();
+	close(a); // unplugged
+	read_source(&sources[0]);
+	check(sent_is("%d:0 ", KEY_PLAYPAUSE) && nsources == 0, "a mouse unplugged lets go of its key");
+
+	fa = mouse(&a);
+	report(a, EV_KEY, KEY_MUTE, 1);
+	read_source(&sources[0]);
+	sent_keys();
+	key_down(fa, KEY_MUTE, false);
+	report(a, EV_SYN, SYN_DROPPED, 0);
+	read_source(&sources[0]);
+	check(sent_is("%d:0 ", KEY_MUTE), "a key release lost in SYN_DROPPED is made up for");
+
+	// A key pressed while the pointer is on its way does not make it jump there
+	hand_x = drawn_x = 0;
+	report(a, EV_REL, REL_X, 40);
+	read_source(&sources[0]);
+	report(a, EV_KEY, KEY_MUTE, 1);
+	read_source(&sources[0]);
+	check(drawn_x < hand_x, "a key leaves the pointer on its path");
+
+	nsources = 0;
+	int k[2];
+	if (pipe2(k, O_NONBLOCK)) {
+		return 1;
+	}
+	key_down(k[0], KEY_ENTER, true);
+	take(k[0], "test", "test keys");
+	check(!grabbed[k[0]], "a mouse with a key down is not grabbed yet");
+	key_down(k[0], KEY_ENTER, false);
+	report(k[1], EV_KEY, KEY_ENTER, 0);
+	read_source(&sources[0]);
+	check(grabbed[k[0]], "it is grabbed once the key is let go");
 
 	return fails != 0;
 }

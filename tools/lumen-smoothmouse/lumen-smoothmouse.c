@@ -14,7 +14,8 @@
 //   pointer, 0 (off) to 200 (default 25): more evens out more of the hand's jerks.
 //   Takes every mouse (relative X/Y and a left button) whose name contains NAME, or
 //   all of them, takes new ones as they are plugged in, and lets go of them when it
-//   exits.
+//   exits. A mouse's device may also have keys (multimedia keys, or a keyboard's):
+//   they are taken with it, and passed on through the virtual device.
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -62,10 +63,10 @@ struct source {
 	int nother;
 	bool wheel, wheel_hr, hwheel, hwheel_hr;
 	int wheel_v, hwheel_v;
-	// the buttons it holds, and whether the kernel dropped some of its events
+	// the buttons and keys it holds, and whether the kernel dropped some of its events
 	unsigned long down[NLONGS(KEY_CNT)];
 	bool dropped;
-	// not yet: a button was down when it showed up
+	// not yet: a button or key was down when it showed up
 	bool grabbed;
 };
 
@@ -239,9 +240,19 @@ static bool is_button(int code) {
 	return code >= BTN_MOUSE && code <= BTN_TASK;
 }
 
-/// `s` now holds button `code` or not. The virtual mouse has each button once:
+/// The buttons and keys the virtual device has: the mouse buttons and every
+/// keyboard and multimedia key, which a mouse's device may carry too. Not those of
+/// tablets, touchpads and joysticks, which would make it pass for one.
+static bool is_passed_on(int code) {
+	return is_button(code) || (code > KEY_RESERVED && code < BTN_MISC) ||
+	       (code >= KEY_OK && code < KEY_CNT &&
+	        !(code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) &&
+	        !(code >= BTN_TRIGGER_HAPPY1 && code <= BTN_TRIGGER_HAPPY40));
+}
+
+/// `s` now holds button or key `code` or not. The virtual device has each one once:
 /// it goes down with the first mouse that holds it and up with the last.
-static void set_button(struct source *s, int code, bool down) {
+static void set_key(struct source *s, int code, bool down) {
 	if (test_bit(s->down, code) == down) {
 		return;
 	}
@@ -254,40 +265,52 @@ static void set_button(struct source *s, int code, bool down) {
 	emit(EV_KEY, code, down);
 }
 
-/// Send the motion so far and set `s`'s buttons to those in `keys`.
-static void sync_buttons(struct source *s, const unsigned long *keys) {
+/// Send the motion so far and set `s`'s buttons and keys to those in `keys`.
+static void sync_keys(struct source *s, const unsigned long *keys) {
 	flush_motion(false);
-	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
-		set_button(s, b, test_bit(keys, b));
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b)) {
+			set_key(s, b, test_bit(keys, b));
+		}
 	}
 	emit(EV_SYN, SYN_REPORT, 0);
 }
 
 /// A whole report has been read from `s`.
 static void end_report(struct source *s) {
-	if (s->nother > 0) {
-		// A click lands where the pointer is by then: all motion first
+	// A click or a turn of the wheel lands where the pointer is by then: all
+	// motion first. A key does not, and leaves the pointer on its path.
+	bool lands = false;
+	for (int i = 0; i < s->nother; i++) {
+		lands |= s->other[i].type != EV_KEY || is_button(s->other[i].code);
+	}
+	if (lands) {
 		hand_x += s->dx;
 		hand_y += s->dy;
 		flush_motion(false);
-		for (int i = 0; i < s->nother; i++) {
-			struct input_event *ev = &s->other[i];
-			if (ev->type == EV_KEY && is_button(ev->code)) {
-				set_button(s, ev->code, ev->value != 0);
-			} else {
-				emit(ev->type, ev->code, ev->value);
-			}
+	}
+	for (int i = 0; i < s->nother; i++) {
+		struct input_event *ev = &s->other[i];
+		if (ev->type != EV_KEY) {
+			emit(ev->type, ev->code, ev->value);
+		} else if (ev->value == 2) {
+			emit(EV_KEY, ev->code, 2); // held: the key repeats
+		} else {
+			set_key(s, ev->code, ev->value != 0);
 		}
-		// Wheels: the virtual mouse has high resolution ones, which then are
-		// all libinput reads
-		if (s->wheel && !s->wheel_hr) {
-			emit(EV_REL, REL_WHEEL_HI_RES, s->wheel_v * 120);
-		}
-		if (s->hwheel && !s->hwheel_hr) {
-			emit(EV_REL, REL_HWHEEL_HI_RES, s->hwheel_v * 120);
-		}
+	}
+	// Wheels: the virtual mouse has high resolution ones, which then are
+	// all libinput reads
+	if (s->wheel && !s->wheel_hr) {
+		emit(EV_REL, REL_WHEEL_HI_RES, s->wheel_v * 120);
+	}
+	if (s->hwheel && !s->hwheel_hr) {
+		emit(EV_REL, REL_HWHEEL_HI_RES, s->hwheel_v * 120);
+	}
+	if (s->nother > 0) {
 		emit(EV_SYN, SYN_REPORT, 0);
-	} else if (s->dx != 0 || s->dy != 0) {
+	}
+	if (!lands && (s->dx != 0 || s->dy != 0)) {
 		add_motion(s->dx, s->dy);
 	}
 	s->dx = s->dy = 0;
@@ -295,23 +318,24 @@ static void end_report(struct source *s) {
 	s->wheel = s->wheel_hr = s->hwheel = s->hwheel_hr = false;
 }
 
-static bool button_down(int fd) {
+/// Whether a button or key that would be passed on is down.
+static bool any_down(int fd) {
 	unsigned long keys[NLONGS(KEY_CNT)] = {0};
 	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
 		return false;
 	}
-	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
-		if (test_bit(keys, b)) {
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b) && test_bit(keys, b)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-/// Grab `s`, unless a button is down: the session saw it pressed and has to see
-/// it released. Says false if it can't be grabbed at all.
+/// Grab `s`, unless a button or key is down: the session saw it pressed and has
+/// to see it released. Says false if it can't be grabbed at all.
 static bool grab(struct source *s) {
-	if (button_down(s->fd)) {
+	if (any_down(s->fd)) {
 		return true;
 	}
 	if (ioctl(s->fd, EVIOCGRAB, 1) < 0) {
@@ -334,13 +358,13 @@ static void read_source(struct source *s) {
 		fprintf(stderr, "lumen-smoothmouse: lost %s (%s)\n", s->name, s->path);
 		// Its releases will never come
 		const unsigned long none[NLONGS(KEY_CNT)] = {0};
-		sync_buttons(s, none);
+		sync_keys(s, none);
 		close(s->fd);
 		*s = sources[--nsources];
 		return;
 	}
 	if (!s->grabbed) {
-		// Still the session's: only wait for its buttons to be let go
+		// Still the session's: only wait for its buttons and keys to be let go
 		if (!grab(s)) {
 			close(s->fd);
 			*s = sources[--nsources];
@@ -356,7 +380,7 @@ static void read_source(struct source *s) {
 				memset(keys, 0, sizeof(keys));
 			}
 			s->dropped = false;
-			sync_buttons(s, keys);
+			sync_keys(s, keys);
 		} else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
 			end_report(s);
 		} else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
@@ -524,8 +548,10 @@ static int create_virtual(void) {
 		return -1;
 	}
 	ioctl(fd, UI_SET_EVBIT, EV_KEY);
-	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
-		ioctl(fd, UI_SET_KEYBIT, b);
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b)) {
+			ioctl(fd, UI_SET_KEYBIT, b);
+		}
 	}
 	ioctl(fd, UI_SET_EVBIT, EV_REL);
 	const int rels[] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES,
