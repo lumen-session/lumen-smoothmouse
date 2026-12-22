@@ -62,6 +62,9 @@ struct source {
 	int nother;
 	bool wheel, wheel_hr, hwheel, hwheel_hr;
 	int wheel_v, hwheel_v;
+	// the buttons it holds, and whether the kernel dropped some of its events
+	unsigned long down[NLONGS(KEY_CNT)];
+	bool dropped;
 };
 
 static struct source sources[MAX_SOURCES];
@@ -230,6 +233,34 @@ static void add_motion(int dx, int dy) {
 	}
 }
 
+static bool is_button(int code) {
+	return code >= BTN_MOUSE && code <= BTN_TASK;
+}
+
+/// `s` now holds button `code` or not. The virtual mouse has each button once:
+/// it goes down with the first mouse that holds it and up with the last.
+static void set_button(struct source *s, int code, bool down) {
+	if (test_bit(s->down, code) == down) {
+		return;
+	}
+	s->down[code / BITS_LONG] ^= 1UL << (code % BITS_LONG);
+	for (int i = 0; i < nsources; i++) {
+		if (&sources[i] != s && test_bit(sources[i].down, code)) {
+			return;
+		}
+	}
+	emit(EV_KEY, code, down);
+}
+
+/// Send the motion so far and set `s`'s buttons to those in `keys`.
+static void sync_buttons(struct source *s, const unsigned long *keys) {
+	flush_motion(false);
+	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
+		set_button(s, b, test_bit(keys, b));
+	}
+	emit(EV_SYN, SYN_REPORT, 0);
+}
+
 /// A whole report has been read from `s`.
 static void end_report(struct source *s) {
 	if (s->nother > 0) {
@@ -238,7 +269,12 @@ static void end_report(struct source *s) {
 		hand_y += s->dy;
 		flush_motion(false);
 		for (int i = 0; i < s->nother; i++) {
-			emit(s->other[i].type, s->other[i].code, s->other[i].value);
+			struct input_event *ev = &s->other[i];
+			if (ev->type == EV_KEY && is_button(ev->code)) {
+				set_button(s, ev->code, ev->value != 0);
+			} else {
+				emit(ev->type, ev->code, ev->value);
+			}
 		}
 		// Wheels: the virtual mouse has high resolution ones, which then are
 		// all libinput reads
@@ -265,17 +301,32 @@ static void read_source(struct source *s) {
 	}
 	if (n <= 0) {
 		fprintf(stderr, "lumen-smoothmouse: lost %s (%s)\n", s->name, s->path);
+		// Its releases will never come
+		const unsigned long none[NLONGS(KEY_CNT)] = {0};
+		sync_buttons(s, none);
 		close(s->fd);
 		*s = sources[--nsources];
 		return;
 	}
 	for (size_t i = 0; i < (size_t)n / sizeof(*evs); i++) {
 		struct input_event *ev = &evs[i];
-		if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+		if (ev->type == EV_SYN && ev->code == SYN_REPORT && s->dropped) {
+			// The rest of what was lost: ask what is held now
+			unsigned long keys[NLONGS(KEY_CNT)] = {0};
+			if (ioctl(s->fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+				memset(keys, 0, sizeof(keys));
+			}
+			s->dropped = false;
+			sync_buttons(s, keys);
+		} else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
 			end_report(s);
 		} else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
 			s->dx = s->dy = 0;
 			s->nother = 0;
+			s->wheel = s->wheel_hr = s->hwheel = s->hwheel_hr = false;
+			s->dropped = true;
+		} else if (s->dropped) {
+			continue;
 		} else if (ev->type == EV_REL && ev->code == REL_X) {
 			s->dx += ev->value;
 		} else if (ev->type == EV_REL && ev->code == REL_Y) {

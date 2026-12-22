@@ -1,0 +1,134 @@
+// The buttons lumen-smoothmouse passes on, tried on pipes in place of the mice and
+// of the virtual mouse: no device is opened, and nothing is ever grabbed.
+#define _GNU_SOURCE
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <string.h>
+#include <unistd.h>
+
+// What the kernel would say of each pipe: the buttons down now, and whether it
+// was asked to be grabbed
+static unsigned long keys_now[1024][(KEY_CNT / (8 * sizeof(long))) + 1];
+static int grabbed[1024];
+
+static int test_ioctl(int fd, unsigned long request, ...) {
+	va_list ap;
+	va_start(ap, request);
+	void *arg = va_arg(ap, void *);
+	va_end(ap);
+	if (request == EVIOCGRAB) {
+		grabbed[fd] = arg != NULL;
+		return 0;
+	}
+	if (_IOC_TYPE(request) == 'E' && _IOC_NR(request) == _IOC_NR(EVIOCGKEY(0))) {
+		size_t n = _IOC_SIZE(request);
+		memcpy(arg, keys_now[fd], n < sizeof(*keys_now) ? n : sizeof(*keys_now));
+		return (int)n;
+	}
+	return -1;
+}
+
+#define ioctl test_ioctl
+#define main smoothmouse_main
+#include "../../tools/lumen-smoothmouse/lumen-smoothmouse.c"
+#undef main
+#undef ioctl
+
+static int out; // what the virtual mouse was sent
+static int fails;
+
+static void check(bool ok, const char *what) {
+	printf("%s - %s\n", ok ? "ok" : "not ok", what);
+	fails += !ok;
+}
+
+// The presses (1) and releases (0) of BTN_LEFT sent since the last call, as text
+static const char *sent(void) {
+	static char text[64];
+	struct input_event ev;
+	size_t n = 0;
+	while (read(out, &ev, sizeof(ev)) == sizeof(ev)) {
+		if (ev.type == EV_KEY && ev.code == BTN_LEFT && n + 1 < sizeof(text)) {
+			text[n++] = ev.value ? '1' : '0';
+		}
+	}
+	text[n] = '\0';
+	return text;
+}
+
+static void report(int fd, int type, int code, int value) {
+	struct input_event ev[2] = {{.type = (unsigned short)type,
+	                             .code = (unsigned short)code,
+	                             .value = value},
+	                            {.type = EV_SYN, .code = SYN_REPORT}};
+	if (write(fd, ev, sizeof(ev)) != sizeof(ev)) {
+		perror("write");
+	}
+}
+
+static void down(int fd, bool on) {
+	unsigned long bit = 1UL << (BTN_LEFT % (8 * sizeof(long)));
+	if (on) {
+		keys_now[fd][BTN_LEFT / (8 * sizeof(long))] |= bit;
+	} else {
+		keys_now[fd][BTN_LEFT / (8 * sizeof(long))] &= ~bit;
+	}
+}
+
+// A mouse: the source reads one end of a pipe, the test writes the other
+static int mouse(int *to) {
+	int p[2];
+	if (pipe2(p, O_NONBLOCK)) {
+		return -1;
+	}
+	struct source *s = &sources[nsources++];
+	memset(s, 0, sizeof(*s));
+	s->fd = p[0];
+	*to = p[1];
+	return p[0];
+}
+
+int main(void) {
+	int p[2];
+	if (pipe2(p, O_NONBLOCK)) {
+		return 1;
+	}
+	out = p[0];
+	uifd = p[1];
+	int a, b;
+
+	mouse(&a);
+	report(a, EV_KEY, BTN_LEFT, 1);
+	read_source(&sources[0]);
+	check(!strcmp(sent(), "1"), "a press goes through");
+	close(a); // unplugged
+	read_source(&sources[0]);
+	check(!strcmp(sent(), "0") && nsources == 0, "a mouse unplugged lets go of its button");
+
+	int fa = mouse(&a);
+	report(a, EV_KEY, BTN_LEFT, 1);
+	read_source(&sources[0]);
+	sent();
+	down(fa, false); // released while the kernel dropped events
+	report(a, EV_SYN, SYN_DROPPED, 0);
+	read_source(&sources[0]);
+	check(!strcmp(sent(), "0"), "a release lost in SYN_DROPPED is made up for");
+	nsources = 0;
+
+	mouse(&a);
+	mouse(&b);
+	report(a, EV_KEY, BTN_LEFT, 1);
+	read_source(&sources[0]);
+	report(b, EV_KEY, BTN_LEFT, 1);
+	read_source(&sources[1]);
+	report(a, EV_KEY, BTN_LEFT, 0);
+	read_source(&sources[0]);
+	check(!strcmp(sent(), "1"), "a button two mice hold stays down when one lets go");
+	report(b, EV_KEY, BTN_LEFT, 0);
+	read_source(&sources[1]);
+	check(!strcmp(sent(), "0"), "and is released with the other");
+
+	return fails != 0;
+}
