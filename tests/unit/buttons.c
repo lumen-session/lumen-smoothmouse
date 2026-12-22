@@ -5,10 +5,14 @@
 #include <linux/uinput.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -108,6 +112,42 @@ static void key_down(int fd, int code, bool on) {
 	} else {
 		keys_now[fd][code / (8 * sizeof(long))] &= ~bit;
 	}
+}
+
+// What the service manager would be told, on an abstract socket of the test's own
+static void check_service_manager(void) {
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	char name[64];
+	snprintf(name, sizeof(name), "@smoothmouse-unit-%d", (int)getpid());
+	memcpy(addr.sun_path + 1, name + 1, strlen(name) - 1);
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&addr,
+	                   (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(name)))) {
+		check(false, "a socket to be notified on");
+		return;
+	}
+	char got[64] = "";
+	setenv("NOTIFY_SOCKET", name, 1);
+	notify_manager("READY=1");
+	ssize_t n = recv(fd, got, sizeof(got) - 1, 0);
+	check(n == 7 && !strcmp(got, "READY=1"), "the service manager is told over NOTIFY_SOCKET");
+	unsetenv("NOTIFY_SOCKET");
+	notify_manager("READY=1");
+	check(recv(fd, got, sizeof(got), 0) < 0, "and nobody is, without one");
+	close(fd);
+
+	unsetenv("WATCHDOG_PID");
+	unsetenv("WATCHDOG_USEC");
+	check(watchdog_period() == 0, "no watchdog unless asked for");
+	setenv("WATCHDOG_USEC", "10000000", 1);
+	check(watchdog_period() == 5000000000LL, "the watchdog is told twice in its time");
+	char pid[32];
+	snprintf(pid, sizeof(pid), "%d", (int)getpid() + 1);
+	setenv("WATCHDOG_PID", pid, 1);
+	check(watchdog_period() == 0, "not a watchdog meant for another process");
+	snprintf(pid, sizeof(pid), "%d", (int)getpid());
+	setenv("WATCHDOG_PID", pid, 1);
+	check(watchdog_period() == 5000000000LL, "but one meant for this one");
 }
 
 static void report(int fd, int type, int code, int value) {
@@ -257,6 +297,8 @@ int main(void) {
 	report(k[1], EV_KEY, KEY_ENTER, 0);
 	read_source(&sources[0]);
 	check(grabbed[k[0]], "it is grabbed once the key is let go");
+
+	check_service_manager();
 
 	return fails != 0;
 }

@@ -16,6 +16,7 @@
 //   all of them, takes new ones as they are plugged in, and lets go of them when it
 //   exits. A mouse's device may also have keys (multimedia keys, or a keyboard's):
 //   they are taken with it, and passed on through the virtual device.
+//   Run by systemd it says when it is ready, and keeps its watchdog fed.
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -27,13 +28,16 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -574,6 +578,40 @@ static int create_virtual(void) {
 	return fd;
 }
 
+/// Tell the service manager `state`, as sd_notify does: a datagram to the unix
+/// socket NOTIFY_SOCKET names ('@' for an abstract one). Nothing without it.
+static void notify_manager(const char *state) {
+	const char *path = getenv("NOTIFY_SOCKET");
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	size_t len = path ? strlen(path) : 0;
+	if (len < 2 || len >= sizeof(addr.sun_path) || (path[0] != '/' && path[0] != '@')) {
+		return;
+	}
+	memcpy(addr.sun_path, path, len);
+	if (path[0] == '@') {
+		addr.sun_path[0] = '\0';
+	}
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || sendto(fd, state, strlen(state), MSG_NOSIGNAL, (struct sockaddr *)&addr,
+	                     (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) < 0) {
+		perror("lumen-smoothmouse: notifying the service manager");
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
+/// How often to tell the watchdog, in ns: twice in the time it allows, or 0 if
+/// there is none for this process.
+static int64_t watchdog_period(void) {
+	const char *usec = getenv("WATCHDOG_USEC"), *pid = getenv("WATCHDOG_PID");
+	if (!usec || (pid && strtol(pid, NULL, 10) != (long)getpid())) {
+		return 0;
+	}
+	long long us = strtoll(usec, NULL, 10);
+	return us > 0 ? (int64_t)us * 1000 / 2 : 0;
+}
+
 static void on_signal(int sig) {
 	(void)sig;
 	quit = 1;
@@ -614,7 +652,16 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	scan();
+	notify_manager("READY=1");
 	int64_t next_report = now_ns() + 5000000000LL;
+	// The watchdog is fed from this loop, so a stuck one is restarted
+	int64_t watchdog = watchdog_period(), next_ping = now_ns();
+	// Wake up with nothing to read for whichever of the two comes round
+	int idle_ms = verbose ? 5000 : -1;
+	int ping_ms = (int)(watchdog / 1000000);
+	if (watchdog > 0 && (idle_ms < 0 || ping_ms < idle_ms)) {
+		idle_ms = ping_ms > 0 ? ping_ms : 1;
+	}
 
 	while (!quit) {
 		struct pollfd pfds[MAX_SOURCES + 2];
@@ -624,7 +671,7 @@ int main(int argc, char **argv) {
 		pfds[nsources] = (struct pollfd){.fd = timerfd, .events = POLLIN};
 		pfds[nsources + 1] = (struct pollfd){.fd = ifd, .events = POLLIN};
 		int nsrc = nsources;
-		int r = poll(pfds, (nfds_t)nsrc + 2, verbose ? 5000 : -1);
+		int r = poll(pfds, (nfds_t)nsrc + 2, idle_ms);
 		if (r < 0 && errno != EINTR) {
 			perror("lumen-smoothmouse: poll");
 			break;
@@ -644,12 +691,17 @@ int main(int argc, char **argv) {
 			read_inotify(ifd);
 		}
 		int64_t t = now_ns();
+		if (watchdog > 0 && t >= next_ping) {
+			notify_manager("WATCHDOG=1");
+			next_ping = t + watchdog;
+		}
 		if (verbose && t >= next_report) {
 			fprintf(stderr, "lumen-smoothmouse: report interval %.2f ms\n",
 			        (double)interval / 1e6);
 			next_report = t + 5000000000LL;
 		}
 	}
+	notify_manager("STOPPING=1");
 	flush_motion(true);
 	for (int i = 0; i < nsources; i++) {
 		ioctl(sources[i].fd, EVIOCGRAB, 0);
