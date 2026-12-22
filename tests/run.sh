@@ -7,7 +7,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export LUMEN_PREFIX=$PREFIX
 cd "$HERE/.."
 fail=0
+export BUILD=${BUILD:-$PWD/build}
 t() { echo "== $*"; timeout 900 "$@" || { echo "FAILED: $*"; fail=1; }; }
+[ -d "$BUILD" ] && t meson test -C "$BUILD" --print-errorlogs
 if [ -w /dev/uinput ]; then t tests/smoothmouse/run.sh "$PREFIX"
 else echo 'SKIP tests/smoothmouse: needs root and /dev/uinput'; fi
 exit $fail

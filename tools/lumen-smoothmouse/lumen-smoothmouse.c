@@ -14,7 +14,9 @@
 //   pointer, 0 (off) to 200 (default 25): more evens out more of the hand's jerks.
 //   Takes every mouse (relative X/Y and a left button) whose name contains NAME, or
 //   all of them, takes new ones as they are plugged in, and lets go of them when it
-//   exits.
+//   exits. A mouse's device may also have keys (multimedia keys, or a keyboard's):
+//   they are taken with it, and passed on through the virtual device.
+//   Run by systemd it says when it is ready, and keeps its watchdog fed.
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -26,13 +28,16 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -62,6 +67,11 @@ struct source {
 	int nother;
 	bool wheel, wheel_hr, hwheel, hwheel_hr;
 	int wheel_v, hwheel_v;
+	// the buttons and keys it holds, and whether the kernel dropped some of its events
+	unsigned long down[NLONGS(KEY_CNT)];
+	bool dropped;
+	// not yet: a button or key was down when it showed up
+	bool grabbed;
 };
 
 static struct source sources[MAX_SOURCES];
@@ -230,31 +240,116 @@ static void add_motion(int dx, int dy) {
 	}
 }
 
+static bool is_button(int code) {
+	return code >= BTN_MOUSE && code <= BTN_TASK;
+}
+
+/// The buttons and keys the virtual device has: the mouse buttons and every
+/// keyboard and multimedia key, which a mouse's device may carry too. Not those of
+/// tablets, touchpads and joysticks, which would make it pass for one.
+static bool is_passed_on(int code) {
+	return is_button(code) || (code > KEY_RESERVED && code < BTN_MISC) ||
+	       (code >= KEY_OK && code < KEY_CNT &&
+	        !(code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) &&
+	        !(code >= BTN_TRIGGER_HAPPY1 && code <= BTN_TRIGGER_HAPPY40));
+}
+
+/// `s` now holds button or key `code` or not. The virtual device has each one once:
+/// it goes down with the first mouse that holds it and up with the last.
+static void set_key(struct source *s, int code, bool down) {
+	if (test_bit(s->down, code) == down) {
+		return;
+	}
+	s->down[code / BITS_LONG] ^= 1UL << (code % BITS_LONG);
+	for (int i = 0; i < nsources; i++) {
+		if (&sources[i] != s && test_bit(sources[i].down, code)) {
+			return;
+		}
+	}
+	emit(EV_KEY, code, down);
+}
+
+/// Send the motion so far and set `s`'s buttons and keys to those in `keys`.
+static void sync_keys(struct source *s, const unsigned long *keys) {
+	flush_motion(false);
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b)) {
+			set_key(s, b, test_bit(keys, b));
+		}
+	}
+	emit(EV_SYN, SYN_REPORT, 0);
+}
+
 /// A whole report has been read from `s`.
 static void end_report(struct source *s) {
-	if (s->nother > 0) {
-		// A click lands where the pointer is by then: all motion first
+	// A click or a turn of the wheel lands where the pointer is by then: all
+	// motion first. A key does not, and leaves the pointer on its path.
+	bool lands = false;
+	for (int i = 0; i < s->nother; i++) {
+		lands |= s->other[i].type != EV_KEY || is_button(s->other[i].code);
+	}
+	if (lands) {
 		hand_x += s->dx;
 		hand_y += s->dy;
 		flush_motion(false);
-		for (int i = 0; i < s->nother; i++) {
-			emit(s->other[i].type, s->other[i].code, s->other[i].value);
+	}
+	for (int i = 0; i < s->nother; i++) {
+		struct input_event *ev = &s->other[i];
+		if (ev->type != EV_KEY) {
+			emit(ev->type, ev->code, ev->value);
+		} else if (ev->value == 2) {
+			emit(EV_KEY, ev->code, 2); // held: the key repeats
+		} else {
+			set_key(s, ev->code, ev->value != 0);
 		}
-		// Wheels: the virtual mouse has high resolution ones, which then are
-		// all libinput reads
-		if (s->wheel && !s->wheel_hr) {
-			emit(EV_REL, REL_WHEEL_HI_RES, s->wheel_v * 120);
-		}
-		if (s->hwheel && !s->hwheel_hr) {
-			emit(EV_REL, REL_HWHEEL_HI_RES, s->hwheel_v * 120);
-		}
+	}
+	// Wheels: the virtual mouse has high resolution ones, which then are
+	// all libinput reads
+	if (s->wheel && !s->wheel_hr) {
+		emit(EV_REL, REL_WHEEL_HI_RES, s->wheel_v * 120);
+	}
+	if (s->hwheel && !s->hwheel_hr) {
+		emit(EV_REL, REL_HWHEEL_HI_RES, s->hwheel_v * 120);
+	}
+	if (s->nother > 0) {
 		emit(EV_SYN, SYN_REPORT, 0);
-	} else if (s->dx != 0 || s->dy != 0) {
+	}
+	if (!lands && (s->dx != 0 || s->dy != 0)) {
 		add_motion(s->dx, s->dy);
 	}
 	s->dx = s->dy = 0;
 	s->nother = 0;
 	s->wheel = s->wheel_hr = s->hwheel = s->hwheel_hr = false;
+}
+
+/// Whether a button or key that would be passed on is down.
+static bool any_down(int fd) {
+	unsigned long keys[NLONGS(KEY_CNT)] = {0};
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+		return false;
+	}
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b) && test_bit(keys, b)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// Grab `s`, unless a button or key is down: the session saw it pressed and has
+/// to see it released. Says false if it can't be grabbed at all.
+static bool grab(struct source *s) {
+	if (any_down(s->fd)) {
+		return true;
+	}
+	if (ioctl(s->fd, EVIOCGRAB, 1) < 0) {
+		fprintf(stderr, "lumen-smoothmouse: can't take %s (%s): %s\n", s->name,
+		        s->path, strerror(errno));
+		return false;
+	}
+	s->grabbed = true;
+	fprintf(stderr, "lumen-smoothmouse: smoothing %s (%s)\n", s->name, s->path);
+	return true;
 }
 
 static void read_source(struct source *s) {
@@ -265,17 +360,40 @@ static void read_source(struct source *s) {
 	}
 	if (n <= 0) {
 		fprintf(stderr, "lumen-smoothmouse: lost %s (%s)\n", s->name, s->path);
+		// Its releases will never come
+		const unsigned long none[NLONGS(KEY_CNT)] = {0};
+		sync_keys(s, none);
 		close(s->fd);
 		*s = sources[--nsources];
 		return;
 	}
+	if (!s->grabbed) {
+		// Still the session's: only wait for its buttons and keys to be let go
+		if (!grab(s)) {
+			close(s->fd);
+			*s = sources[--nsources];
+		}
+		return;
+	}
 	for (size_t i = 0; i < (size_t)n / sizeof(*evs); i++) {
 		struct input_event *ev = &evs[i];
-		if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+		if (ev->type == EV_SYN && ev->code == SYN_REPORT && s->dropped) {
+			// The rest of what was lost: ask what is held now
+			unsigned long keys[NLONGS(KEY_CNT)] = {0};
+			if (ioctl(s->fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+				memset(keys, 0, sizeof(keys));
+			}
+			s->dropped = false;
+			sync_keys(s, keys);
+		} else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
 			end_report(s);
 		} else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
 			s->dx = s->dy = 0;
 			s->nother = 0;
+			s->wheel = s->wheel_hr = s->hwheel = s->hwheel_hr = false;
+			s->dropped = true;
+		} else if (s->dropped) {
+			continue;
 		} else if (ev->type == EV_REL && ev->code == REL_X) {
 			s->dx += ev->value;
 		} else if (ev->type == EV_REL && ev->code == REL_Y) {
@@ -346,6 +464,20 @@ static bool read_sysfs(const char *dev, const char *what, char *out, size_t size
 	return n > 0;
 }
 
+/// Add the open mouse `fd` to the sources.
+static void take(int fd, const char *path, const char *name) {
+	struct source *s = &sources[nsources];
+	memset(s, 0, sizeof(*s));
+	s->fd = fd;
+	snprintf(s->path, sizeof(s->path), "%s", path);
+	snprintf(s->name, sizeof(s->name), "%s", name);
+	if (grab(s)) {
+		nsources++;
+	} else {
+		close(fd);
+	}
+}
+
 /// Take the device at `path` if it is a mouse to smooth.
 static void probe(const char *path) {
 	if (nsources >= MAX_SOURCES) {
@@ -379,18 +511,7 @@ static void probe(const char *path) {
 		close(fd);
 		return;
 	}
-	if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-		fprintf(stderr, "lumen-smoothmouse: can't take %s (%s): %s\n", name, path,
-		        strerror(errno));
-		close(fd);
-		return;
-	}
-	struct source *s = &sources[nsources++];
-	memset(s, 0, sizeof(*s));
-	s->fd = fd;
-	snprintf(s->path, sizeof(s->path), "%s", path);
-	snprintf(s->name, sizeof(s->name), "%s", name);
-	fprintf(stderr, "lumen-smoothmouse: smoothing %s (%s)\n", name, path);
+	take(fd, path, name);
 }
 
 static void scan(void) {
@@ -431,8 +552,10 @@ static int create_virtual(void) {
 		return -1;
 	}
 	ioctl(fd, UI_SET_EVBIT, EV_KEY);
-	for (int b = BTN_MOUSE; b <= BTN_TASK; b++) {
-		ioctl(fd, UI_SET_KEYBIT, b);
+	for (int b = 0; b < KEY_CNT; b++) {
+		if (is_passed_on(b)) {
+			ioctl(fd, UI_SET_KEYBIT, b);
+		}
 	}
 	ioctl(fd, UI_SET_EVBIT, EV_REL);
 	const int rels[] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES,
@@ -453,6 +576,40 @@ static int create_virtual(void) {
 		return -1;
 	}
 	return fd;
+}
+
+/// Tell the service manager `state`, as sd_notify does: a datagram to the unix
+/// socket NOTIFY_SOCKET names ('@' for an abstract one). Nothing without it.
+static void notify_manager(const char *state) {
+	const char *path = getenv("NOTIFY_SOCKET");
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	size_t len = path ? strlen(path) : 0;
+	if (len < 2 || len >= sizeof(addr.sun_path) || (path[0] != '/' && path[0] != '@')) {
+		return;
+	}
+	memcpy(addr.sun_path, path, len);
+	if (path[0] == '@') {
+		addr.sun_path[0] = '\0';
+	}
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || sendto(fd, state, strlen(state), MSG_NOSIGNAL, (struct sockaddr *)&addr,
+	                     (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) < 0) {
+		perror("lumen-smoothmouse: notifying the service manager");
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
+/// How often to tell the watchdog, in ns: twice in the time it allows, or 0 if
+/// there is none for this process.
+static int64_t watchdog_period(void) {
+	const char *usec = getenv("WATCHDOG_USEC"), *pid = getenv("WATCHDOG_PID");
+	if (!usec || (pid && strtol(pid, NULL, 10) != (long)getpid())) {
+		return 0;
+	}
+	long long us = strtoll(usec, NULL, 10);
+	return us > 0 ? (int64_t)us * 1000 / 2 : 0;
 }
 
 static void on_signal(int sig) {
@@ -495,7 +652,16 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	scan();
+	notify_manager("READY=1");
 	int64_t next_report = now_ns() + 5000000000LL;
+	// The watchdog is fed from this loop, so a stuck one is restarted
+	int64_t watchdog = watchdog_period(), next_ping = now_ns();
+	// Wake up with nothing to read for whichever of the two comes round
+	int idle_ms = verbose ? 5000 : -1;
+	int ping_ms = (int)(watchdog / 1000000);
+	if (watchdog > 0 && (idle_ms < 0 || ping_ms < idle_ms)) {
+		idle_ms = ping_ms > 0 ? ping_ms : 1;
+	}
 
 	while (!quit) {
 		struct pollfd pfds[MAX_SOURCES + 2];
@@ -505,7 +671,7 @@ int main(int argc, char **argv) {
 		pfds[nsources] = (struct pollfd){.fd = timerfd, .events = POLLIN};
 		pfds[nsources + 1] = (struct pollfd){.fd = ifd, .events = POLLIN};
 		int nsrc = nsources;
-		int r = poll(pfds, (nfds_t)nsrc + 2, verbose ? 5000 : -1);
+		int r = poll(pfds, (nfds_t)nsrc + 2, idle_ms);
 		if (r < 0 && errno != EINTR) {
 			perror("lumen-smoothmouse: poll");
 			break;
@@ -525,12 +691,17 @@ int main(int argc, char **argv) {
 			read_inotify(ifd);
 		}
 		int64_t t = now_ns();
+		if (watchdog > 0 && t >= next_ping) {
+			notify_manager("WATCHDOG=1");
+			next_ping = t + watchdog;
+		}
 		if (verbose && t >= next_report) {
 			fprintf(stderr, "lumen-smoothmouse: report interval %.2f ms\n",
 			        (double)interval / 1e6);
 			next_report = t + 5000000000LL;
 		}
 	}
+	notify_manager("STOPPING=1");
 	flush_motion(true);
 	for (int i = 0; i < nsources; i++) {
 		ioctl(sources[i].fd, EVIOCGRAB, 0);

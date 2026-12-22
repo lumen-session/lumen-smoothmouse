@@ -7,14 +7,51 @@
 [Unit]
 Description=Lumen smooth pointer: steadies the mouse's motion
 After=systemd-udevd.service
+# The older daemon it comes from: two of them would fight over the same mice.
+Conflicts=smoothmouse.service
+After=smoothmouse.service
 
 [Service]
+# It says when the mice are taken, and then that it is still going: stuck, it is
+# killed, which gives the mice back, and started again.
+Type=notify
+NotifyAccess=main
+WatchdogSec=10
 ExecStart=@bindir@/lumen-smoothmouse --smooth 1 --stabilize 30
 Restart=on-failure
 RestartSec=1
 # It mostly sleeps; when the mouse moves it must not wait behind other work.
 CPUSchedulingPolicy=fifo
 CPUSchedulingPriority=20
+
+# It needs the input devices, uinput, sysfs to read and the notify socket, and no
+# more. (No PrivateDevices, which would hide the mice, and no RestrictRealtime.)
+DevicePolicy=closed
+DeviceAllow=char-input rw
+DeviceAllow=/dev/uinput rw
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

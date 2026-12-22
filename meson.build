@@ -19,3 +19,9 @@ if smoothmouse_opt.allowed()
                  configuration: {'bindir': prefix / get_option('bindir')},
                  install_dir: unitdir)
 endif
+
+# The buttons, on pipes: opens no device
+if smoothmouse_opt.allowed()
+  test('buttons', executable('buttons-test', 'tests/unit/buttons.c',
+                             dependencies: cc.find_library('m'), build_by_default: false))
+endif
