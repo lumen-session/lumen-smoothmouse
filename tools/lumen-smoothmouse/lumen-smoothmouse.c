@@ -4,7 +4,7 @@
 // uneven steps, more so when a report comes late or is lost; along the path, it
 // moves at the hand's speed every frame. A stabilizer then evens out the hand's own
 // little jerks, as in drawing programs. Buttons and wheels go through at once,
-// the pointer first brought to where the hand is. Motion goes out at up to 4000 Hz,
+// the pointer first brought to where the hand is. Motion goes out at up to 1000 Hz,
 // so each pixel leaves close to when it is due.
 //
 // usage: lumen-smoothmouse [--match NAME] [--smooth INTERVALS] [--stabilize MS] [--verbose]
@@ -43,7 +43,14 @@
 
 #define VIRTUAL_NAME "smoothmouse virtual pointer"
 #define MAX_SOURCES 16
-#define TICK_NS 250000LL                   // 4000 Hz out, while moving
+#define TICK_NS 1000000LL                  // 1000 Hz out, while moving
+// The kernel keeps a device's events for a session that is late to read them, and when
+// they don't fit it drops them all: a click among them is lost whole. For a mouse it
+// keeps 128, which the motion alone fills in some 40 ms, and a loaded machine leaves
+// the X server without a turn for longer. How many it keeps grows with the axes and
+// touch slots a device has: with these it is 4096, more than a second. Without touch
+// coordinates it is still a mouse, and nothing is ever sent on them.
+#define ROOM_SLOTS 100
 #define MIN_INTERVAL_NS 1000000LL          // a 1000 Hz mouse: pass through
 #define MAX_INTERVAL_NS 16000000LL         // slower than 62 Hz: don't wait longer
 #define START_INTERVAL_NS 8000000LL        // until measured: 125 Hz
@@ -564,6 +571,10 @@ static int create_virtual(void) {
 		ioctl(fd, UI_SET_RELBIT, rels[i]);
 	}
 	ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER);
+	struct uinput_abs_setup room = {.code = ABS_MT_SLOT, .absinfo.maximum = ROOM_SLOTS - 1};
+	if (ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0 || ioctl(fd, UI_ABS_SETUP, &room) < 0) {
+		perror("lumen-smoothmouse: room for late readers");
+	}
 	struct uinput_setup setup = {0};
 	setup.id.bustype = BUS_VIRTUAL;
 	setup.id.vendor = 0x1d6b;

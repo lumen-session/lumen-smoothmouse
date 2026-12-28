@@ -7,6 +7,7 @@ PROGRAM = PREFIX + "/bin/lumen-smoothmouse"
 NAME = "smoothmouse-test-source"
 VIRTUAL = "smoothmouse virtual pointer"
 EV_SYN, EV_KEY, EV_REL, REL_X, BTN_LEFT = 0, 1, 2, 0, 0x110
+EVIOCGRAB = 0x40044590
 UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
 UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = 0x405C5503, 0x5501, 0x5502
 FRAME = 1 / 75
@@ -63,6 +64,10 @@ class Mouse:
         os.write(self.fd, struct.pack("llHHi", 0, 0, EV_REL, REL_X, dx) +
                  struct.pack("llHHi", 0, 0, EV_SYN, 0, 0))
 
+    def report(self, *events):
+        """One report: (kind, code, value) of each event."""
+        os.write(self.fd, b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (EV_SYN, 0, 0))))
+
     def close(self):
         fcntl.ioctl(self.fd, UI_DEV_DESTROY)
         os.close(self.fd)
@@ -83,6 +88,33 @@ def record(fd, seconds):
                 got.append((sec + usec / 1e6, value))
     os.close(fd)
     return got
+
+
+class Session:
+    """Reads the virtual mouse when told to, as a session that may be late. `at`:
+    where the pointer was at each press; `up`: how many releases."""
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, EVIOCGRAB, 1)  # the real session never sees these clicks
+        self.x, self.at, self.up = 0, [], 0
+
+    def read(self):
+        while True:
+            try:
+                data = os.read(self.fd, 24 * 256)
+            except BlockingIOError:
+                return
+            for i in range(0, len(data), 24):
+                kind, code, value = struct.unpack("llHHi", data[i:i + 24])[2:]
+                if kind == EV_REL and code == REL_X:
+                    self.x += value
+                elif kind == EV_KEY and code == BTN_LEFT and value:
+                    self.at.append(self.x)
+                elif kind == EV_KEY and code == BTN_LEFT:
+                    self.up += 1
+
+    def close(self):
+        os.close(self.fd)
 
 
 def per_frame(motion):
@@ -178,6 +210,50 @@ class Case(unittest.TestCase):
         raw, moved = self.smoothed("--smooth", "0.5", "--stabilize", "0", hand=self.jerky(1.5))
         self.assertEqual(sum(dx for _, dx in raw), moved)
         self.assertLess(change(per_frame(steady)), 0.6 * change(per_frame(raw)))
+
+    def clicks(self, late, n=12):
+        """Click n times while the hand moves and the session reads nothing for
+        `late` seconds around each: the session, and where the hand was."""
+        before = nodes(VIRTUAL)
+        proc = subprocess.Popen([PROGRAM, "--match", NAME, "--stabilize", "30"],
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        virtual = new_node(VIRTUAL, before)
+        while NAME not in proc.stderr.readline():
+            self.assertIsNone(proc.poll())
+        session = Session(virtual)
+        self.addCleanup(session.close)
+        time.sleep(0.3)
+        hand, x, steps = [], 0, max(6, int(late / 0.008))
+        for i in range(n):
+            dx = -12 if i % 2 else 12
+            for step in range(steps):
+                report = [(EV_REL, REL_X, dx), (EV_REL, 1, dx)]
+                x += dx
+                if step == steps // 2 - 1:
+                    report.append((EV_KEY, BTN_LEFT, 1))
+                    hand.append(x)
+                elif step == steps // 2 + 2:
+                    report.append((EV_KEY, BTN_LEFT, 0))
+                self.mouse.report(*report)
+                time.sleep(0.008)
+            session.read()
+            time.sleep(0.15)
+            session.read()
+        return session, hand
+
+    def test_no_click_is_lost_when_the_session_is_late(self):
+        # a loaded machine leaves the X server without a turn for this long; the
+        # motion meanwhile overflows what the kernel keeps for it
+        session, hand = self.clicks(late=0.3)
+        self.assertEqual((len(session.at), session.up), (len(hand), len(hand)))
+
+    def test_a_click_lands_where_the_hand_was(self):
+        # late or not, with all the motion before it and none of what came after
+        session, hand = self.clicks(late=0.3)
+        self.assertEqual(session.at, hand)
 
     def test_a_test_mouse_is_only_taken_when_asked(self):
         before = nodes(VIRTUAL)
